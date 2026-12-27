@@ -1353,7 +1353,7 @@ const mediaFileIds = [
           ${attachmentImagesHtml}
           ${attachmentVideosHtml}
           ${attachmentFilesHtml}
-          <div class="st">相关推文</div>${articleHtml ? `<div class="hscroll">${articleHtml}</div>` : '<div class="card cp mut">相关推文待添加</div>'}
+          ${articleHtml ? `<div class="st">相关推文</div><div class="hscroll">${articleHtml}</div>` : ''}
           ${can(a.access)?videoHtml(appVideos,'应用视频'):''}
 
           <div class="st">相关资料</div>${fileHtml}
