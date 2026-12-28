@@ -6,8 +6,8 @@ function loadPreview(){
  const document={getElementById:id=>{if(!elements.has(id))elements.set(id,element());return elements.get(id)},querySelector:s=>s==='.status'?element():null,querySelectorAll:()=>[],addEventListener:(name,fn)=>{(events[name]||=[]).push(fn)},documentElement:element()}
  const context=vm.createContext({document,console,URLSearchParams,location:{search:''},setInterval(){},setTimeout(){},clearTimeout(){},matchMedia:()=>({matches:false})});context.window=context
  const html=fs.readFileSync(require('node:path').join(__dirname,'../preview.html'),'utf8')
- const scripts=[...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)].map(m=>m[1])
- for(let code of scripts){code=code.replace('  syncIndustriesFromCloudBase();\n})();','  window.testAPI={PAGES,S,APPS,PRODUCTS,INDUSTRIES,go,frame,marketSingleHtml,marketMultiHtml,saveDraft,restoreDraft,syncIndustriesFromCloudBase};\n})();');vm.runInContext(code,context)}
+ const scripts=[...html.matchAll(/<script(\s[^>]*)?>([\s\S]*?)<\/script>/g)].map(([,attrs,body])=>attrs?.includes('src="utils/catalog.js"')?fs.readFileSync(require('node:path').join(__dirname,'../utils/catalog.js'),'utf8'):body)
+ for(let code of scripts){code=code.replace('  syncIndustriesFromCloudBase();\n})();','  window.testAPI={PAGES,S,APPS,PRODUCTS,INDUSTRIES,go,frame,marketSingleHtml,marketMultiHtml,saveDraft,restoreDraft,syncIndustriesFromCloudBase,syncProductsFromCloudBase};\n})();');vm.runInContext(code,context)}
  return {context,api:context.testAPI,elements,events}
 }
 test('all preview page render functions execute across four roles',()=>{
@@ -43,7 +43,7 @@ test('cloud resource loading reads every page and keeps all video URLs',async()=
  const application={_id:'app1',code:'live-app',applicationCategory:'cat1',name:'云应用',videoFile:['https://test/main1.mp4','https://test/main2.mp4']}
  const resources=Array.from({length:101},(_,i)=>({_id:'resource'+i,application:'app1',title:'视频'+i,resourceKind:'video',resourceFile:['https://test/'+i+'a.mp4','https://test/'+i+'b.mp4']}))
  const model=(name,rows)=>({list:async({pageNumber,pageSize})=>{calls.push([name,pageNumber]);return {data:{records:rows.slice((pageNumber-1)*pageSize,pageNumber*pageSize)}}}})
- context.cloudbase={init:()=>({models:{industries:model('industries',[industry]),application_categories:model('categories',[category]),applications:model('applications',[application]),application_resources:model('resources',resources)}})}
+ context.cloudbase={init:()=>({models:{industries:model('industries',[industry]),application_categories:model('categories',[category]),applications:model('applications',[application]),application_videos:model('resources',resources)}})}
  await api.syncIndustriesFromCloudBase()
  assert(calls.some(([name,page])=>name==='resources'&&page===2))
  assert.equal(api.APPS.length,1);assert.equal(api.APPS[0].resources.length,101)
@@ -92,3 +92,92 @@ test('web application resources exclude hidden and staff-only articles and files
  a.articles=['旧推文'];a.resources=[{kind:'article',title:'隐藏推文',visible:false,externalUrl:'https://test/hidden'},{kind:'document',title:'隐藏文档',visible:false,resourceFileUrl:'https://test/hidden.pdf'},{kind:'article',title:'员工推文',access:'staff',externalUrl:'https://test/staff'},{kind:'article',title:'有效推文',externalUrl:'https://test/public'}]
  const html=api.PAGES['app-detail'].render({},{id:a.id});assert.match(html,/有效推文/);for(const value of ['隐藏推文','隐藏文档','员工推文','旧推文','https://test/hidden','https://test/staff'])assert(!html.includes(value))
 })
+
+test('application attachments resolve, render, and reflect removals on refresh', async () => {
+ const {api, context}=loadPreview();
+ const app={
+  _id:'app1',code:'live-app',name:'应用附件验收',applicationCategory:'cat1',
+  attachmentImages:['cloud://test/image1.jpg',{fileID:'cloud://test/image2.jpg'}],
+  attachmentVideos:[{value:['cloud://test/video1.mp4','cloud://test/video2.mp4']},'cloud://test/inaccessible.mp4'],
+  attachmentFiles:['cloud://test/file1.pdf','cloud://test/file2.xlsx']
+ };
+ const model=records=>({list:async()=>({data:{records}})});
+ context.cloudbase={init:()=>({
+  models:{
+   industries:model([{_id:'i1',code:'transportation',name:'交通'}]),
+   application_categories:model([{_id:'cat1',code:'traffic-passenger',industry:'i1',name:'乘用车'}]),
+   applications:model([app]),
+   application_articles:model([]), application_videos:model([]),
+   application_documents:model([]), application_ach:model([])
+  },
+  callFunction:async()=>({result:{ok:true,modules:[]}}),
+  getTempFileURL:async({fileList})=>({fileList:fileList
+   .filter(fileId=>!fileId.endsWith('inaccessible.mp4'))
+   .map(fileID=>({fileID,tempFileURL:fileID.replace('cloud://test/','https://example.test/')}))})
+ })};
+ assert.equal(await api.syncIndustriesFromCloudBase(),true);
+ api.S.user={role:'certified'};
+ const render=()=>api.PAGES['app-detail'].render({},{id:'live-app'});
+ assert.match(render(),/应用图片（2）/);
+ assert.match(render(),/应用视频（3）/);
+ assert.match(render(),/应用文件（2）/);
+ assert.match(render(),/video2\.mp4/);
+ assert.match(render(),/file2\.xlsx/);
+ assert.match(render(),/视频 3暂无法访问/);
+ api.S.user={role:'guest'};
+ assert.doesNotMatch(render(),/image1\.jpg|video1\.mp4|file1\.pdf/);
+ api.S.user={role:'certified'};
+ app.attachmentFiles.shift();
+ assert.equal(await api.syncIndustriesFromCloudBase(),true);
+ assert.match(render(),/应用文件（1）/);
+ assert.doesNotMatch(render(),/file1\.pdf/);
+});
+
+test('CloudBase links resolve by record ID and refresh when the target is removed', async () => {
+ const {api,context}=loadPreview();
+ const app={_id:'app1',code:'wearables',name:'智能穿戴设备密封与防护解决方案',
+  applicationCategory:'cat1',targetProduct:{_id:'product1'},
+  relatedProductCodes:' MA422-code\n MA422-code，unknown-code '};
+ const smart={...app,_id:'app2',code:'smart-wearable',targetProduct:{_id:'product2'},relatedProductCodes:''};
+ const laptop={...app,_id:'app3',code:'laptop',targetProduct:undefined,relatedProductCodes:'MA422-code'};
+ const product={_id:'product1',code:'epoxy-code',name:'5-minute epoxy',brand:'Devcon',
+  accessScope:'registered'};
+ const ma422={...product,_id:'product2',code:'MA422-code',name:'MA422'};
+ const model=records=>({list:async()=>({data:{records}})});
+ context.cloudbase={init:()=>({
+  models:{
+   industries:model([{_id:'i1',code:'transportation',name:'交通'}]),
+   application_categories:model([{_id:'cat1',industry:'i1',name:'乘用车'}]),
+   applications:model([app,smart,laptop]), product:model([product,ma422]),
+   application_articles:model([]),application_videos:model([]),
+   application_documents:model([]),application_ach:model([])
+  },
+  callFunction:async()=>({result:{ok:true,modules:[]}})
+ })};
+ api.S.user={role:'certified'};
+ await Promise.all([api.syncIndustriesFromCloudBase(),api.syncProductsFromCloudBase()]);
+ const renderApp=()=>api.PAGES['app-detail'].render({},{id:'wearables'});
+ assert.match(renderApp(),/data-go="product-detail" data-q="\{&quot;id&quot;:&quot;epoxy-code&quot;\}">5-minute epoxy/);
+ assert.equal((renderApp().match(/>MA422<\/button>/g)||[]).length,1);
+ const renderMa422=()=>api.PAGES['product-detail'].render({},{id:'MA422-code'});
+ for(const id of ['wearables','smart-wearable','laptop']){
+  assert.ok(renderMa422().includes(`&quot;id&quot;:&quot;${id}&quot;`));
+ }
+ const renderProduct=()=>api.PAGES['product-detail'].render({},{id:'epoxy-code'});
+ assert.match(renderProduct(),/data-go="app-detail" data-q="\{&quot;id&quot;:&quot;wearables&quot;\}"/);
+ api.S.user={role:'guest'};
+ assert.doesNotMatch(renderApp(),/5-minute epoxy/);
+ assert.doesNotMatch(renderProduct(),/data-go="app-detail"/);
+ api.S.user={role:'certified'};
+ product.targetApplication={_id:'app1'};
+ await api.syncProductsFromCloudBase();
+ assert.equal((renderProduct().match(/data-go="app-detail"/g)||[]).length,1);
+ delete product.targetApplication;
+ await api.syncProductsFromCloudBase();
+ delete app.targetProduct;
+ delete app.relatedProductCodes;
+ await api.syncIndustriesFromCloudBase();
+ assert.doesNotMatch(renderApp(),/5-minute epoxy/);
+ assert.doesNotMatch(renderProduct(),/data-go="app-detail"/);
+ assert.doesNotMatch(renderMa422(),/&quot;id&quot;:&quot;wearables&quot;/);
+});
